@@ -1,0 +1,7 @@
+/alembic/
+/app/modules/
+/tests/test_auth.py
+/alembic.ini
+/platform.db
+/test_main.http
+/.venv/

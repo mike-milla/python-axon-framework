@@ -1,0 +1,39 @@
+# config.yaml — Platform Root Configuration
+# ==========================================
+# All values here are available via app.config("platform.<key>")
+# Override any value by setting an environment variable:
+#   PLATFORM__DATABASE_URL=postgresql://...
+#   PLATFORM__DEBUG=true
+
+platform:
+  # ---- Database --------------------------------------------------------
+  # Supported backends (install the matching driver):
+  #   SQLite    sqlite:///./platform.db          (default, no extra install)
+  #   Postgres  postgresql://user:pass@host/db   (pip install psycopg2-binary)
+  #   MySQL     mysql+pymysql://user:pass@host/db (pip install pymysql)
+  database_url: "sqlite:///./platform.db"
+
+  # ---- Application -----------------------------------------------------
+  debug: false
+  secret_key: "change-me-in-production"
+  allowed_hosts:
+    - "*"
+
+  # ---- Logging ---------------------------------------------------------
+  log_level: "INFO"
+
+  # ---- Modules ---------------------------------------------------------
+  # Optionally list modules to force-disable even if manifest.enabled = true
+  disabled_modules: []
+
+  # ---- Mail ------------------------------------------------------------
+  # Platform boots SmtpMailer if host is set, NullMailer (logs only) otherwise.
+  # Override the driver entirely in any module: self.override(Mailer, MyMailer)
+  mail:
+    host:     ""                        # e.g. smtp.gmail.com
+    port:     587
+    username: ""
+    password: ""
+    from:     "Platform <no-reply@example.com>"
+    tls:      true                      # STARTTLS on port 587
+    ssl:      false                     # SMTPS on port 465

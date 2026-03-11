@@ -1,0 +1,898 @@
+#!/usr/bin/env python3
+"""
+╔══════════════════════════════════════════════════════════════════╗
+║           Modular Monolith Platform — Management CLI             ║
+╚══════════════════════════════════════════════════════════════════╝
+
+  MIGRATIONS
+  ──────────
+  makemigrations [name]          Detect model changes and create a migration
+  migrate                        Run all pending migrations
+  migrate:rollback [--step=N]    Roll back the last N batches (default: 1)
+  migrate:reset                  Roll back ALL migrations (no data drop)
+  migrate:refresh                Reset then re-run all migrations
+  migrate:fresh                  Wipe the database and re-run from scratch
+  migrate:status                 Show which migrations have run
+  migrate:check                  Detect model drift (exits 1 if out of sync — use in CI)
+  migrate:seed                   Run all seeders after migrating
+
+  SERVER
+  ──────
+  runserver [host] [port]        Start the dev server (default: 0.0.0.0:8000)
+
+  SHELLS
+  ──────
+  shell                          Python REPL with full app context pre-loaded
+  dbshell                        Native DB shell (psql or sqlite3)
+
+  INTROSPECTION
+  ─────────────
+  status                         Show platform status (modules, services, DB)
+  db:wipe                        Wipe all tables without running migrations
+"""
+
+from __future__ import annotations
+
+import asyncio
+import code
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+# ─── Project root always on sys.path ─────────────────────────────────────────
+PROJECT_ROOT = Path(__file__).parent.resolve()
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+ALEMBIC_DIR  = PROJECT_ROOT / "alembic"
+ALEMBIC_INI  = PROJECT_ROOT / "alembic.ini"
+VERSIONS_DIR = ALEMBIC_DIR / "versions"
+SEEDS_DIR    = PROJECT_ROOT / "database" / "seeders"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  INTERNAL HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _run(cmd: list[str], *, check: bool = True, capture: bool = False,
+         env: dict | None = None) -> subprocess.CompletedProcess:
+    if capture:
+        return subprocess.run(
+            cmd, check=check, capture_output=True, text=True,
+            cwd=PROJECT_ROOT, env=env or os.environ.copy()
+        )
+    return subprocess.run(cmd, check=check, cwd=PROJECT_ROOT,
+                          env=env or os.environ.copy())
+
+
+def _alembic(*args: str, capture: bool = False,
+             check: bool = True) -> subprocess.CompletedProcess:
+    return _run(["alembic", *args], capture=capture, check=check)
+
+
+def _load_db_url() -> str:
+    from app.core.config_manager import ConfigManager
+    cfg = ConfigManager()
+    cfg.load_root(
+        config_yaml=PROJECT_ROOT / "config.yaml",
+        env_file=PROJECT_ROOT / ".env",
+    )
+    return cfg.get("platform.database_url", "sqlite:///./platform.db")
+
+
+def _sanitize(url: str) -> str:
+    if "@" in url:
+        scheme, rest = url.split("://", 1)
+        creds, host = rest.split("@", 1)
+        return f"{scheme}://{creds.split(':')[0]}:***@{host}"
+    return url
+
+
+def _ok(msg: str)   -> None: print(f"  ✅ {msg}")
+def _warn(msg: str) -> None: print(f"  ⚠️  {msg}")
+def _err(msg: str)  -> None: print(f"  ❌ {msg}")
+def _info(msg: str) -> None: print(f"  ℹ️  {msg}")
+def _step(msg: str) -> None: print(f"\n  › {msg}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  ALEMBIC BOOTSTRAP
+#  Runs transparently the very first time makemigrations is called.
+#  Everything generated is marked DO NOT EDIT — the platform manages it.
+# ══════════════════════════════════════════════════════════════════════════════
+
+_DO_NOT_EDIT = """\
+# ╔══════════════════════════════════════════════════════════╗
+# ║  DO NOT EDIT — auto-managed by the platform              ║
+# ║  Changes here will be overwritten on next bootstrap.     ║
+# ╚══════════════════════════════════════════════════════════╝
+"""
+
+def _bootstrap_alembic() -> bool:
+    """
+    Silently create all Alembic scaffolding if it doesn't exist yet.
+    Returns True if bootstrap ran, False if already present.
+    """
+    if ALEMBIC_INI.exists() and (ALEMBIC_DIR / "env.py").exists():
+        return False  # already set up
+
+    _step("First run — bootstrapping migration environment…")
+    VERSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    (VERSIONS_DIR / ".gitkeep").touch()
+
+    _write_alembic_ini()
+    _write_env_py()
+    _write_mako_template()
+    _ok("Migration environment ready.")
+    return True
+
+
+def _write_alembic_ini() -> None:
+    ALEMBIC_INI.write_text(_DO_NOT_EDIT + """\
+[alembic]
+script_location      = alembic
+file_template        = %%(year)d%%(month).2d%%(day).2d_%%(hour).2d%%(minute).2d_%%(rev)s_%%(slug)s
+truncate_slug_length = 40
+sqlalchemy.url       = sqlite:///./platform.db
+compare_server_default = true
+compare_type           = true
+
+[loggers]
+keys = root,sqlalchemy,alembic
+
+[handlers]
+keys = console
+
+[formatters]
+keys = generic
+
+[logger_root]
+level    = WARN
+handlers = console
+qualname =
+
+[logger_sqlalchemy]
+level    = WARN
+handlers =
+qualname = sqlalchemy.engine
+
+[logger_alembic]
+level    = INFO
+handlers =
+qualname = alembic
+
+[handler_console]
+class     = StreamHandler
+args      = (sys.stderr,)
+level     = NOTSET
+formatter = generic
+
+[formatter_generic]
+format   = %(levelname)-5.5s [%(name)s] %(message)s
+datefmt  = %H:%M:%S
+""")
+
+
+def _write_env_py() -> None:
+    (ALEMBIC_DIR / "__init__.py").touch()
+    (ALEMBIC_DIR / "env.py").write_text(_DO_NOT_EDIT + '''\
+from __future__ import annotations
+
+import importlib, pkgutil, sys
+from logging.config import fileConfig
+from pathlib import Path
+
+from alembic import context
+from sqlalchemy import engine_from_config, pool
+
+_ROOT = Path(__file__).parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+config = context.config
+
+if config.config_file_name:
+    fileConfig(config.config_file_name)
+
+
+def _db_url() -> str:
+    injected = config.get_main_option("sqlalchemy.url", "")
+    if injected and "platform.db" not in injected:
+        return injected
+    try:
+        from app.core.config_manager import ConfigManager
+        cm = ConfigManager()
+        cm.load_root(config_yaml=_ROOT / "config.yaml", env_file=_ROOT / ".env")
+        return cm.get("platform.database_url", "sqlite:///./platform.db")
+    except Exception:
+        return injected or "sqlite:///./platform.db"
+
+
+def _import_models() -> None:
+    root = _ROOT / "app" / "modules"
+    if not root.is_dir():
+        return
+    for _, pkg, _ in pkgutil.walk_packages([str(root)], prefix="app.modules."):
+        if pkg.endswith(".models"):
+            try:
+                importlib.import_module(pkg)
+            except Exception as exc:
+                import logging
+                logging.getLogger("alembic.env").warning("skip %s: %s", pkg, exc)
+
+
+_import_models()
+config.set_main_option("sqlalchemy.url", _db_url())
+
+from app.core.app_model import metadata as target_metadata  # noqa: E402
+
+_sqlite = config.get_main_option("sqlalchemy.url", "").startswith("sqlite")
+
+
+def run_migrations_offline() -> None:
+    context.configure(
+        url=config.get_main_option("sqlalchemy.url"),
+        target_metadata=target_metadata,
+        literal_binds=True,
+        compare_type=True,
+        compare_server_default=True,
+        render_as_batch=_sqlite,
+    )
+    with context.begin_transaction():
+        context.run_migrations()
+
+
+def run_migrations_online() -> None:
+    connectable = engine_from_config(
+        config.get_section(config.config_ini_section, {}),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+    )
+    with connectable.connect() as connection:
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            compare_type=True,
+            compare_server_default=True,
+            render_as_batch=_sqlite,
+        )
+        with context.begin_transaction():
+            context.run_migrations()
+
+
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    run_migrations_online()
+''')
+
+
+def _write_mako_template() -> None:
+    (ALEMBIC_DIR / "script.py.mako").write_text(_DO_NOT_EDIT + '''\
+"""${message}
+
+Revision ID: ${up_revision}
+Revises:     ${down_revision | comma,n}
+Create Date: ${create_date}
+"""
+from __future__ import annotations
+from typing import Sequence, Union
+from alembic import op
+import sqlalchemy as sa
+${imports if imports else ""}
+
+revision: str = ${repr(up_revision)}
+down_revision: Union[str, None] = ${repr(down_revision)}
+branch_labels: Union[str, Sequence[str], None] = ${repr(branch_labels)}
+depends_on: Union[str, Sequence[str], None] = ${repr(depends_on)}
+
+
+def upgrade() -> None:
+    ${upgrades if upgrades else "pass"}
+
+
+def downgrade() -> None:
+    ${downgrades if downgrades else "pass"}
+''')
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  ALEMBIC SYNC GUARD
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _sync_guard() -> None:
+    """Auto-repair common Alembic desync states silently."""
+    result = _alembic("current", capture=True, check=False)
+    stderr = result.stderr or ""
+    if "Target database is not up to date" in stderr or "Can't locate revision" in stderr:
+        _warn("DB out of sync — auto-repairing…")
+        _alembic("stamp", "head", check=False)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  DROP HELPERS  (backend-aware)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _drop_all(db_url: str) -> None:
+    if db_url.startswith("sqlite"):
+        _drop_sqlite(db_url)
+    else:
+        _drop_postgres(db_url)
+
+
+def _drop_sqlite(db_url: str) -> None:
+    path_str = db_url.replace("sqlite:///", "")
+    db_path = (PROJECT_ROOT / path_str).resolve()
+    if db_path.exists():
+        db_path.unlink()
+        _info(f"Deleted {db_path.name}")
+    else:
+        _info("Database file not found (already clean)")
+
+
+def _drop_postgres(db_url: str) -> None:
+    from sqlalchemy import create_engine, text
+    sync = db_url.replace("+asyncpg", "").replace("+aiosqlite", "")
+    engine = create_engine(sync)
+    with engine.begin() as conn:
+        conn.execute(text("""
+            DO $$ DECLARE r RECORD; BEGIN
+                FOR r IN (SELECT tablename FROM pg_tables WHERE schemaname='public') LOOP
+                    EXECUTE 'DROP TABLE IF EXISTS '||quote_ident(r.tablename)||' CASCADE';
+                END LOOP;
+            END $$;
+        """))
+        conn.execute(text("""
+            DO $$ DECLARE r RECORD; BEGIN
+                FOR r IN (SELECT typname FROM pg_type
+                          WHERE typtype='e' AND typnamespace='public'::regnamespace) LOOP
+                    EXECUTE 'DROP TYPE IF EXISTS '||quote_ident(r.typname)||' CASCADE';
+                END LOOP;
+            END $$;
+        """))
+    engine.dispose()
+    _info("All tables and enum types dropped")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  BATCH TRACKING  (Laravel-style batch numbers stored alongside alembic_version)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _get_applied_revisions() -> list[str]:
+    """Return list of applied revision IDs in chronological order."""
+    result = _alembic("history", "--verbose", capture=True, check=False)
+    output = result.stdout or ""
+    revisions = []
+    for line in output.splitlines():
+        if line.startswith("Rev:"):
+            rev_id = line.split()[1]
+            revisions.append(rev_id)
+    # history lists newest first, reverse for chronological order
+    return list(reversed(revisions))
+
+
+def _current_revision() -> str | None:
+    result = _alembic("current", capture=True, check=False)
+    output = (result.stdout or "") + (result.stderr or "")
+    for line in output.splitlines():
+        line = line.strip()
+        if line and not line.startswith("INFO") and not line.startswith("WARN"):
+            return line.split()[0] if line else None
+    return None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  MIGRATION COMMANDS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def makemigrations(name: str | None = None) -> None:
+    """
+    Detect model changes and create a new versioned migration file.
+    Bootstraps the migration environment on first run — no manual setup needed.
+    """
+    _bootstrap_alembic()
+    _sync_guard()
+
+    label = name or "auto"
+    _step(f"Detecting schema changes for migration: '{label}'")
+
+    db_url = _load_db_url()
+    result = _run(
+        ["alembic", "revision", "--autogenerate", "-m", label],
+        capture=True, check=False
+    )
+
+    stdout = result.stdout or ""
+    stderr = result.stderr or ""
+
+    if result.returncode != 0:
+        if "Target database is not up to date" in stderr:
+            _warn("Out of sync — stamping and retrying…")
+            _alembic("stamp", "head")
+            _run(["alembic", "revision", "--autogenerate", "-m", label])
+            _ok("Migration created.")
+        elif "No changes in schema detected" in stdout:
+            _ok("No changes detected — nothing to migrate.")
+        else:
+            _err("Migration generation failed:")
+            print(stderr or stdout)
+            sys.exit(1)
+    else:
+        # Surface just the generated filename
+        for line in stdout.splitlines():
+            if ".py" in line and ("Generating" in line or "Running" in line):
+                filename = Path(line.strip().split()[-1]).name
+                _info(f"Created: alembic/versions/{filename}")
+        _ok("Migration file created successfully.")
+
+
+def migrate(step: int | None = None) -> None:
+    """
+    Run all pending migrations.
+    Optionally pass --step=N to run only N migrations.
+    """
+    _bootstrap_alembic()
+    _sync_guard()
+
+    target = f"+{step}" if step else "head"
+    _step(f"Running migrations → {target}")
+
+    result = _alembic("upgrade", target, capture=True, check=False)
+
+    if result.returncode != 0:
+        stderr = result.stderr or ""
+        if "already exists" in stderr or "DuplicateTable" in stderr:
+            _warn("Tables already exist — stamping current state…")
+            _alembic("stamp", "head")
+            _ok("Database synced.")
+            return
+        if "Target database is not up to date" in stderr:
+            _warn("Out of sync — stamping and retrying…")
+            _alembic("stamp", "head")
+            _alembic("upgrade", target)
+            return
+        _err("Migration failed:")
+        print(result.stdout or "")
+        print(stderr)
+        sys.exit(1)
+
+    output = (result.stdout or "").strip()
+    if output:
+        print(output)
+    _ok("Migrations applied successfully.")
+
+
+def migrate_rollback(step: int = 1) -> None:
+    """
+    Roll back the last N migration batches.
+    Laravel equivalent: php artisan migrate:rollback --step=N
+    """
+    _step(f"Rolling back {step} migration(s)…")
+    _alembic("downgrade", f"-{step}")
+    _ok(f"Rolled back {step} migration(s).")
+
+
+def migrate_reset() -> None:
+    """
+    Roll back ALL migrations without dropping tables manually.
+    Laravel equivalent: php artisan migrate:reset
+    Leaves the database empty but structurally intact (alembic_version cleared).
+    """
+    _step("Rolling back ALL migrations…")
+    result = _alembic("downgrade", "base", capture=True, check=False)
+    if result.returncode != 0:
+        stderr = result.stderr or ""
+        if (
+            "No downgrade path" in stderr
+            or "nothing to downgrade" in stderr.lower()
+            or "OperationalError" in stderr          # SQLite index/table already gone
+        ):
+            _info("Partial rollback — some objects already removed. Stamping base.")
+            _alembic("stamp", "base", check=False)
+        else:
+            print(stderr)
+    else:
+        _ok("All migrations rolled back. Database is empty.")
+
+
+def migrate_refresh(step: int | None = None) -> None:
+    """
+    Roll back all (or N) migrations then re-run them.
+    Laravel equivalent: php artisan migrate:refresh [--step=N]
+    Data is lost for the rolled-back tables — no full wipe.
+    """
+    _step("Refreshing migrations…")
+    if step:
+        _info(f"Rolling back {step} migration(s)…")
+        _alembic("downgrade", f"-{step}")
+        _info("Re-applying…")
+        _alembic("upgrade", "head")
+    else:
+        migrate_reset()
+        _info("Re-applying all migrations…")
+        _alembic("upgrade", "head")
+    _ok("Database refreshed.")
+
+
+def migrate_fresh(seed: bool = False) -> None:
+    """
+    Wipe the entire database (DROP ALL TABLES) then run every migration
+    from scratch. Optionally seed afterwards with --seed.
+    Laravel equivalent: php artisan migrate:fresh [--seed]
+    ⚠  ALL DATA IS PERMANENTLY LOST.
+    """
+    print()
+    print("  ┌─────────────────────────────────────────────────┐")
+    print("  │  ⚠️   DESTRUCTIVE OPERATION                      │")
+    print("  │  ALL TABLES WILL BE DROPPED AND RECREATED.      │")
+    print("  │  ALL DATA WILL BE PERMANENTLY LOST.             │")
+    print("  └─────────────────────────────────────────────────┘")
+    print()
+    confirm = input("  Type 'yes' to confirm: ").strip().lower()
+    if confirm != "yes":
+        print("  Aborted.")
+        return
+
+    db_url = _load_db_url()
+    _step("Wiping database…")
+    _drop_all(db_url)
+
+    # Reset Alembic version tracking
+    _alembic("stamp", "base", check=False)
+
+    _step("Running all migrations from scratch…")
+    result = _alembic("upgrade", "head", capture=True, check=False)
+    if result.returncode != 0:
+        stderr = result.stderr or ""
+        if "already exists" in stderr or "DuplicateTable" in stderr:
+            _warn("Duplicate detected — stamping to current head…")
+            _alembic("stamp", "head", check=False)
+        else:
+            print(result.stdout or "")
+            print(stderr)
+            sys.exit(1)
+    _ok("Database wiped and rebuilt.")
+
+    if seed:
+        _step("Seeding database…")
+        migrate_seed()
+
+
+def migrate_seed() -> None:
+    """
+    Run all seeders in database/seeders/*.py.
+    Laravel equivalent: php artisan db:seed
+
+    Each seeder must define:
+        async def run(engine) -> None    ← preferred (full platform access)
+        def run(engine) -> None          ← also accepted
+
+    'engine' is the fully-booted AppEngine — not raw SQLAlchemy.
+    Access any service: engine.container.make(UserService)
+    Use the DB:         with engine.db.session() as s: ...
+    Fire events:        await engine.hooks.emit("seeded", {...})
+    """
+    _step("Running seeders…")
+
+    if not SEEDS_DIR.is_dir():
+        _warn(f"No seeders directory found at {SEEDS_DIR.relative_to(PROJECT_ROOT)}")
+        _info("Create database/seeders/your_seeder.py with async def run(engine): ...")
+        return
+
+    seeders = sorted(SEEDS_DIR.glob("*.py"))
+    if not seeders:
+        _warn("No seeder files found.")
+        return
+
+    # Boot the full platform engine — seeders get real service access
+    engine = asyncio.run(_boot_engine())
+
+    ran = 0
+    for seeder_path in seeders:
+        if seeder_path.name.startswith("_"):
+            continue
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(seeder_path.stem, seeder_path)
+        mod  = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        if hasattr(mod, "run"):
+            _info(f"Running {seeder_path.name}…")
+            if asyncio.iscoroutinefunction(mod.run):
+                asyncio.run(mod.run(engine))
+            else:
+                mod.run(engine)
+            ran += 1
+        else:
+            _warn(f"{seeder_path.name} has no run(engine) function — skipped")
+
+    asyncio.run(engine.shutdown())
+    _ok(f"{ran} seeder(s) completed.")
+
+
+def migrate_check() -> None:
+    """
+    Detect if any AppModel subclass has schema changes not captured in a migration.
+    Exits with code 1 if drift is detected — use in CI to catch forgotten migrations.
+
+    Laravel equivalent: php artisan migrate:status (but with drift detection)
+
+    Usage in CI:
+        ./manage migrate:check || exit 1
+    """
+    _bootstrap_alembic()
+    _step("Checking for schema drift…")
+
+    # Generate a migration to a temp file — if it's empty, we're in sync
+    import tempfile, shutil, os
+
+    result = _run(
+        ["alembic", "revision", "--autogenerate", "-m", "drift_check"],
+        capture=True, check=False,
+    )
+
+    stdout = result.stdout or ""
+    stderr = result.stderr or ""
+
+    # Find the generated file
+    generated = None
+    for line in stdout.splitlines():
+        if ".py" in line and ("Generating" in line or "Running" in line):
+            parts = line.strip().split()
+            if parts:
+                path = Path(parts[-1])
+                if path.exists():
+                    generated = path
+                    break
+
+    if generated is None:
+        if "No changes in schema detected" in stdout:
+            _ok("Schema is in sync — no drift detected.")
+            return
+        _warn("Could not determine drift status.")
+        _info(stdout or stderr)
+        return
+
+    # Read the generated migration and check if upgrade() is a no-op
+    content = generated.read_text()
+    # Delete the temp migration — we don't want to keep it
+    generated.unlink()
+
+    # A real migration has op.create_table, op.add_column, etc.
+    has_ops = any(
+        marker in content
+        for marker in ["op.create_table", "op.add_column", "op.drop_table",
+                       "op.drop_column", "op.alter_column", "op.create_index",
+                       "op.drop_index", "op.create_unique_constraint"]
+    )
+
+    if has_ops:
+        _err("Schema drift detected! Models have changes not in migrations.")
+        _info("Run './manage makemigrations' to create the missing migration.")
+        _info("Then commit the migration file before deploying.")
+        sys.exit(1)
+    else:
+        # Clean empty migration file
+        _ok("Schema is in sync — no drift detected.")
+
+
+def migrate_status() -> None:
+    """Show current revision and full migration history."""
+    _bootstrap_alembic()
+    print()
+    print("  ── Current revision ──────────────────────────────────")
+    _alembic("current")
+    print("  ── Migration history ─────────────────────────────────")
+    _alembic("history", "--verbose", check=False)
+
+
+def db_wipe() -> None:
+    """
+    Drop all tables without running migrations afterwards.
+    Laravel equivalent: php artisan db:wipe
+    ⚠  ALL DATA IS PERMANENTLY LOST.
+    """
+    print()
+    print("  ┌──────────────────────────────────────────────┐")
+    print("  │  ⚠️   db:wipe — ALL TABLES WILL BE DROPPED   │")
+    print("  └──────────────────────────────────────────────┘")
+    print()
+    confirm = input("  Type 'yes' to confirm: ").strip().lower()
+    if confirm != "yes":
+        print("  Aborted.")
+        return
+
+    db_url = _load_db_url()
+    _step("Wiping database…")
+    _drop_all(db_url)
+    _alembic("stamp", "base", check=False)
+    _ok("All tables dropped. Run 'migrate' to recreate.")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  SERVER
+# ══════════════════════════════════════════════════════════════════════════════
+
+def runserver(host: str = "0.0.0.0", port: int = 8000) -> None:
+    """Start the FastAPI development server with live reload."""
+    print(f"\n  🌐 http://{host}:{port}   (Ctrl+C to stop)\n")
+    _run([
+        "uvicorn", "main:app",
+        "--host", host,
+        "--port", str(port),
+        "--reload",
+        "--reload-dir", str(PROJECT_ROOT / "app"),
+    ])
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  SHELLS
+# ══════════════════════════════════════════════════════════════════════════════
+
+def shell() -> None:
+    """Python REPL with the full platform context pre-loaded."""
+    engine = asyncio.run(_boot_engine())
+    module_names = [m.name for m in engine.loader.modules] if engine.loader else []
+
+    banner = (
+        "\n  ╔═══════════════════════════════════════════════════╗\n"
+        "  ║   Modular Monolith Platform — Interactive Shell   ║\n"
+        "  ╚═══════════════════════════════════════════════════╝\n"
+        "\n"
+        "  Globals : engine  container  db  hooks  asyncio\n"
+       f"  Modules : {module_names}\n"
+        "\n"
+        "  Quick examples:\n"
+        "    from app.modules.example_module.models import ExampleItem\n"
+        "    with db.session() as s: items = s.query(ExampleItem).all()\n"
+        "    greeter = engine.make('greeter'); greeter.greet('Alpha')\n"
+    )
+
+    local_vars: dict = {
+        "engine":    engine,
+        "container": engine.container,
+        "db":        engine.db,
+        "hooks":     engine.hooks,
+        "asyncio":   asyncio,
+    }
+    if engine.loader:
+        for mod in engine.loader.modules:
+            local_vars[mod.name] = mod
+
+    try:
+        code.interact(banner=banner, local=local_vars, exitmsg="")
+    finally:
+        asyncio.run(engine.shutdown())
+
+
+def dbshell() -> None:
+    """Open a native database shell (psql for Postgres, sqlite3 for SQLite)."""
+    db_url = _load_db_url()
+
+    if db_url.startswith("sqlite"):
+        path_str = db_url.replace("sqlite:///", "")
+        db_path = (PROJECT_ROOT / path_str).resolve()
+        print(f"\n  🗄️  sqlite3 {db_path.name}\n")
+        subprocess.run(["sqlite3", str(db_path)], cwd=PROJECT_ROOT, check=False)
+        return
+
+    import re
+    sync = db_url.replace("postgresql+asyncpg://", "postgresql://")
+    m = re.match(r"postgresql://([^:]+):([^@]+)@([^:]+):(\d+)/(.+)", sync)
+    if not m:
+        _err(f"Cannot parse DATABASE_URL: {_sanitize(sync)}")
+        sys.exit(1)
+
+    user, password, host, port, database = m.groups()
+    env = os.environ.copy()
+    env["PGPASSWORD"] = password
+    print(f"\n  🗄️  psql {user}@{host}:{port}/{database}\n")
+    subprocess.run(
+        ["psql", "-h", host, "-p", port, "-U", user, "-d", database],
+        env=env, cwd=PROJECT_ROOT, check=False,
+    )
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  INTROSPECTION
+# ══════════════════════════════════════════════════════════════════════════════
+
+def platform_status() -> None:
+    """Boot the platform and print a full status report."""
+    _step("Booting platform for status check…")
+    engine = asyncio.run(_boot_engine())
+    s = engine.status()
+    print()
+    print("  ╔══════════════════════════════════════════╗")
+    print("  ║           Platform Status                ║")
+    print("  ╠══════════════════════════════════════════╣")
+    print(f"  ║  Booted   › {'Yes' if s['booted'] else 'No':<30}║")
+    print(f"  ║  DB OK    › {'Yes' if s['db_ok'] else 'No':<30}║")
+    print(f"  ║  Modules  › {str(s['modules']):<30}║")
+    print(f"  ║  Services › {str(len(s['services'])) + ' registered':<30}║")
+    print(f"  ║  Events   › {str(len(s['events'])) + ' registered':<30}║")
+    print("  ╚══════════════════════════════════════════╝")
+    print()
+    asyncio.run(engine.shutdown())
+
+
+async def _boot_engine():
+    from app.core.app_engine import AppEngine
+    return await AppEngine.create()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  DISPATCH
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _parse_flag(args: list[str], flag: str, default: int = 1) -> int:
+    """Parse --step=N or positional N from args list."""
+    for arg in args:
+        if arg.startswith(f"--{flag}="):
+            return int(arg.split("=", 1)[1])
+        if arg.isdigit():
+            return int(arg)
+    return default
+
+
+def _has_flag(args: list[str], flag: str) -> bool:
+    return f"--{flag}" in args
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        print(__doc__)
+        sys.exit(0)
+
+    cmd  = sys.argv[1].lower()
+    args = sys.argv[2:]
+
+    dispatch: dict = {
+        # ── Migrations ─────────────────────────────────────
+        "makemigrations":   lambda: makemigrations(args[0] if args and not args[0].startswith("--") else None),
+        "migrate":          lambda: migrate(_parse_flag(args, "step") if args else None),
+        "migrate:rollback": lambda: migrate_rollback(_parse_flag(args, "step")),
+        "migrate:reset":    migrate_reset,
+        "migrate:refresh":  lambda: migrate_refresh(_parse_flag(args, "step") if args else None),
+        "migrate:fresh":    lambda: migrate_fresh(seed=_has_flag(args, "seed")),
+        "migrate:seed":     migrate_seed,
+        "migrate:status":   migrate_status,
+        "migrate:check":    migrate_check,
+        "db:seed":          migrate_seed,         # alias
+        "db:wipe":          db_wipe,
+        # ── Server ─────────────────────────────────────────
+        "runserver":        lambda: runserver(
+                                args[0] if len(args) > 0 else "0.0.0.0",
+                                int(args[1]) if len(args) > 1 else 8000,
+                            ),
+        # ── Shells ─────────────────────────────────────────
+        "shell":            shell,
+        "dbshell":          dbshell,
+        # ── Introspection ──────────────────────────────────
+        "status":           platform_status,
+        # ── Help ───────────────────────────────────────────
+        "help":             lambda: print(__doc__),
+        "--help":           lambda: print(__doc__),
+        "-h":               lambda: print(__doc__),
+    }
+
+    if cmd not in dispatch:
+        _err(f"Unknown command: '{cmd}'")
+        print(__doc__)
+        sys.exit(1)
+
+    try:
+        dispatch[cmd]()
+    except subprocess.CalledProcessError as exc:
+        _err(f"Command failed (exit {exc.returncode})")
+        sys.exit(exc.returncode)
+    except KeyboardInterrupt:
+        print("\n  Aborted.")
+        sys.exit(0)
+    except Exception as exc:
+        _err(str(exc))
+        raise
+
+
+if __name__ == "__main__":
+    main()

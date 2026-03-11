@@ -1,0 +1,23 @@
+# Platform core
+fastapi>=0.111.0
+uvicorn[standard]>=0.29.0
+pydantic[email]>=2.7.0
+
+# Database
+sqlalchemy>=2.0.0
+alembic>=1.13.0            # optional: for versioned migrations
+
+# Database drivers (uncomment the one you need)
+# psycopg2-binary>=2.9.9   # PostgreSQL
+# pymysql>=1.1.0            # MySQL / MariaDB
+aiosqlite>=0.20.0          # SQLite async support (dev default)
+
+# Config loading
+python-dotenv>=1.0.0
+pyyaml>=6.0.1
+
+# Async utilities
+anyio>=4.3.0
+
+bcrypt>=4.0
+PyJWT>=2.8
