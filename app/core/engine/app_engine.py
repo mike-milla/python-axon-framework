@@ -111,11 +111,11 @@ class AppEngine:
             Log.d("AppEngine", "registering '%s'", mod.name)
             mod.register()
 
-        # 7. Discover models — core auth models + all module models
-        from app.core.db.app_model import AppModel as _AppModel
-        import app.core.auth.models  # noqa — ensures User/PersonalAccessToken in metadata
+        # 7. Discover models — registers all tables in SQLAlchemy metadata.
+        #    Needed so Alembic (via manage) can detect schema changes.
+        #    Migrations are NOT run here — use: python manage migrate
+        import app.core.auth.models  # noqa — registers auth_users / auth_tokens
         self.db.discover_models(modules_dir)
-        # self.db.run_migrations()
 
         # 8. boot() -- async, all modules
         for mod in modules:

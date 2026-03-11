@@ -70,6 +70,7 @@ class ConfigManager:
     def __init__(self) -> None:
         self._tree: dict[str, Any] = {}
         self._flat: dict[str, Any] = {}   # rebuilt on every merge
+        self._env_values: dict[str, Any] = {}  # cached env + .env values
 
     # ------------------------------------------------------------------
     # Phase 1 — Root load
@@ -97,6 +98,9 @@ class ConfigManager:
 
         # 3. Merge real env vars on top (real env wins over .env file)
         env_values.update(os.environ)
+        
+        # Cache for module config merging
+        self._env_values = env_values
 
         # 4. Map PLATFORM__KEY=value → platform.key
         for raw_key, value in env_values.items():
@@ -126,7 +130,7 @@ class ConfigManager:
 
         # Apply env overrides: EXAMPLE_MODULE__DB_URL → example_module.db_url
         prefix = module_name.upper() + "__"
-        for raw_key, value in os.environ.items():
+        for raw_key, value in self._env_values.items():
             if raw_key.startswith(prefix):
                 sub_key = raw_key[len(prefix):].lower()
                 parts = sub_key.split("__")

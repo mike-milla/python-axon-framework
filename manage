@@ -72,7 +72,7 @@ def _alembic(*args: str, capture: bool = False,
 
 
 def _load_db_url() -> str:
-    from app.core.config_manager import ConfigManager
+    from app.core.config.config_manager import ConfigManager
     cfg = ConfigManager()
     cfg.load_root(
         config_yaml=PROJECT_ROOT / "config.yaml",
@@ -201,7 +201,7 @@ def _db_url() -> str:
     if injected and "platform.db" not in injected:
         return injected
     try:
-        from app.core.config_manager import ConfigManager
+        from app.core.config.config_manager import ConfigManager
         cm = ConfigManager()
         cm.load_root(config_yaml=_ROOT / "config.yaml", env_file=_ROOT / ".env")
         return cm.get("platform.database_url", "sqlite:///./platform.db")
@@ -210,6 +210,14 @@ def _db_url() -> str:
 
 
 def _import_models() -> None:
+    # Always import platform core models first (auth, etc.)
+    try:
+        import app.core.auth.models  # noqa
+    except Exception as exc:
+        import logging
+        logging.getLogger("alembic.env").warning("skip core auth models: %s", exc)
+
+    # Then import all module models
     root = _ROOT / "app" / "modules"
     if not root.is_dir():
         return
